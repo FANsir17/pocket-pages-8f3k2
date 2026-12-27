@@ -766,6 +766,19 @@
     color:var(--muted);font-weight:800;font-size:16px;cursor:pointer}
   .mode-switch button.on{background:var(--blue);color:#fff}
   .empty{text-align:center;color:var(--muted);padding:36px 10px;line-height:1.7}
+  .pcustom-entries{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+  .pcustom-entries .entry{padding:18px 16px;border-radius:18px;display:flex;flex-direction:column;gap:4px;font-size:18px}
+  .pcustom-entries .entry span{font-size:13px;color:var(--muted);font-weight:500}
+  .pentry-primary{border:1.5px solid var(--blue)}
+  .pentry-strong{background:var(--blue-soft)}
+  .pcustom-note{display:flex;align-items:center;justify-content:space-between;gap:10px;
+    padding:12px 16px;margin-bottom:10px;border-radius:14px;border:1.5px solid var(--line);
+    background:var(--card);color:var(--ink);font-weight:700}
+  .psection-title{margin:18px 2px 10px;font-size:18px;color:var(--ink)}
+  .psense-editor{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+  .psense-row{display:flex;align-items:center;gap:10px}
+  .psense-row .psense-input{flex:1;margin-bottom:10px}
+  .psense-row .plink{flex:none;margin-bottom:10px}
 </style>
 </head>
 <body>
@@ -2441,7 +2454,7 @@ var storageOk = true;
 function freshState(){
   return { v:1, mode:"keyboard", autoSpeak:true, countdown:true, rareOnly:false, daily:100,
            senses:{}, learned:{}, judgeLog:[], cycleStart:{}, progress:{}, batches:{},
-           customs:[], nextCustomId:1, sel:{ book:"gaokao", stage:1 } };
+           customs:[], nextCustomId:1, customStudy:null, sel:{ book:"gaokao", stage:1 } };
 }
 var S = (function(){
   try{
@@ -2451,6 +2464,58 @@ var S = (function(){
   return freshState();
 })();
 function save(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(S)); }catch(e){ storageOk = false; } }
+/* 数据迁移（兼容旧版，绝不清已有进度）：
+   - customs 归一化：status pending=待背 / done=已过关，id 唯一，nextCustomId 修正；
+   - 旧版把自输入词混进每日批次，今天已生成的批次里剔除这些词，
+     已答的词和顺序不动，pos/baseTotal 按剔除量修正；今后 ensureBatch 不再附加；
+   - customStudy（我不会的词专练队列）形状校验，删掉的词从队列清掉。 */
+function pruneQueueItems(q, dropFn){
+  if (!q || !Array.isArray(q.items)) return;
+  var removedU = {}, removedBeforePos = 0;
+  q.items = q.items.filter(function(it, i){
+    if (!dropFn(it)) return true;
+    removedU[it.u] = 1;
+    if (i < (q.pos || 0)) removedBeforePos++;
+    return false;
+  });
+  var removedCount = Object.keys(removedU).length;
+  if (removedCount){
+    q.pos = Math.max(0, (q.pos || 0) - removedBeforePos);
+    if (typeof q.baseTotal === "number") q.baseTotal = Math.max(0, q.baseTotal - removedCount);
+    ["everWrong","repeatTarget","rareLeft"].forEach(function(k){
+      if (q[k]) Object.keys(removedU).forEach(function(u){ delete q[k][u]; });
+    });
+  }
+  if (q.pos > q.items.length) q.pos = q.items.length;
+}
+function migrateState(){
+  if (!Array.isArray(S.customs)) S.customs = [];
+  var seenId = {}, maxId = 0;
+  S.customs = S.customs.filter(function(c){ return c && c.word; });
+  S.customs.forEach(function(c){
+    c.word = String(c.word).trim();
+    c.zh = String(c.zh || "");
+    c.ipa = String(c.ipa || "");
+    c.status = c.status === "done" ? "done" : "pending";
+    if (c.status === "pending") delete c.masteredAt;
+    if (!c.id || seenId[c.id]) c.id = ++maxId;
+    seenId[c.id] = 1;
+    if (c.id > maxId) maxId = c.id;
+  });
+  if (!S.nextCustomId || S.nextCustomId <= maxId) S.nextCustomId = maxId + 1;
+  if (!S.batches || typeof S.batches !== "object") S.batches = {};
+  Object.keys(S.batches).forEach(function(k){
+    pruneQueueItems(S.batches[k], function(it){ return !!it.c; });
+  });
+  if (S.customStudy && !Array.isArray(S.customStudy.items)) S.customStudy = null;
+  if (S.customStudy){
+    var ids = {};
+    S.customs.forEach(function(c){ ids[c.id] = 1; });
+    pruneQueueItems(S.customStudy, function(it){ return !ids[it.c]; });
+  }
+  save();
+}
+migrateState();
 function countdownOn(){ return S.countdown !== false; }
 function rareOn(){ return S.rareOnly === true; }
 function esc(s){
@@ -2645,17 +2710,7 @@ function ensureBatch(){
               items:plan.words.map(function(w){ return { k:w.toLowerCase(), u:w.toLowerCase(), rep:0 }; }) };
     S.batches[key] = batch;
   }
-  var inBatch = {};
-  batch.items.forEach(function(it){ inBatch[uidOf(it)] = 1; });
-  S.customs.forEach(function(c){
-    if (c.status !== "pending") return;
-    var u = "c" + c.id;
-    if (inBatch[u] || inBatch[c.word.toLowerCase()]) return;
-    batch.items.push({ c:c.id, k:c.word.toLowerCase(), u:u, rep:0 });
-    batch.baseTotal++;
-    batch.everWrong[u] = 1;
-    inBatch[u] = 1;
-  });
+  /* 自输入词不再混进每日任务，单独在「我不会的词」专练里推进 */
   if (!batch.shuffled){
     batch.shuffled = 1;
     var tail = shuffled(batch.items.slice(batch.pos));
@@ -2669,8 +2724,11 @@ function itemView(it){
     var c = S.customs.find(function(x){ return x.id === it.c; });
     if (!c) return null;
     var bank = DICT[c.word.toLowerCase()];
-    return { word:c.word, ipa:c.ipa || (bank?bank.ipa:""), zh:c.zh || (bank?bank.zh:""),
-             key:bank?bank.key:null, customId:c.id, isCustom:true, entry:bank||null };
+    /* zh 以用户编辑/默认义项为准；key 置空让已会义项/改判记录按 c+id 独立存，
+       不和词书背词的熟词僻义记录互相污染，判题也不借全词典额外义项放行 */
+    return { word:c.word, ipa:c.ipa || (bank?bank.ipa:""),
+             zh:c.zh || (bank ? defaultZhForEntry(bank) : ""),
+             key:null, customId:c.id, isCustom:true, entry:bank||null };
   }
   var e = DICT[it.k];
   if (!e) return null;
@@ -2682,8 +2740,8 @@ function repeatState(batch, pos){
   var target = (batch.repeatTarget||{})[u] || 0;
   return { seen:seen, target:target, remaining:Math.max(0,target-seen) };
 }
-function recordAnswer(view, pos, pass, opts){
-  var batch = S.batches[selKey()], it = batch.items[pos], u = uidOf(it);
+function recordInQueue(batch, pos, pass, opts){
+  var it = batch.items[pos], u = uidOf(it);
   var wasWrong = it.r === false;
   var seen = 0;
   for (var i=0;i<=pos;i++) if (uidOf(batch.items[i])===u) seen++;
@@ -2704,12 +2762,6 @@ function recordAnswer(view, pos, pass, opts){
   var remaining = target ? Math.max(0, target-seen) : 0;
   if (opts && opts.rareLeft === true) batch.rareLeft[u] = 1;
   else if (opts && opts.rareLeft === false) delete batch.rareLeft[u];
-  if (view.key && curStage().words.indexOf(view.key) >= 0)
-    S.progress[progKey(view.key)] = { s:(batch.everWrong[u]||batch.rareLeft[u]) ? "r" : "m", t:Date.now() };
-  if (view.customId){
-    var c = S.customs.find(function(x){ return x.id === view.customId; });
-    if (c) c.status = remaining ? "pending" : "done";
-  }
   batch.items = batch.items.filter(function(x,i){ return i<=pos || uidOf(x)!==u; });
   var gap = null;
   if (remaining > 0){
@@ -2720,6 +2772,31 @@ function recordAnswer(view, pos, pass, opts){
   save();
   return { gap:gap, everWrong:!!batch.everWrong[u], rareLeft:!!batch.rareLeft[u],
            remaining:remaining, target:target };
+}
+function recordAnswer(view, pos, pass, opts){
+  var batch = S.batches[selKey()];
+  var rec = recordInQueue(batch, pos, pass, opts);
+  var u = uidOf(batch.items[pos]);
+  if (view.key && curStage().words.indexOf(view.key) >= 0)
+    S.progress[progKey(view.key)] = { s:(batch.everWrong[u]||batch.rareLeft[u]) ? "r" : "m", t:Date.now() };
+  save();
+  return rec;
+}
+/* 专练答题：只推进自输入词状态，不写词书阶段 progress。
+   从未答错答对 1 次（remaining=0）即过关进已过关；答错后滚动重复，连对补满才过关。 */
+function recordCustomAnswer(view, pos, pass, opts){
+  var rec = recordInQueue(S.customStudy, pos, pass, opts);
+  var c = S.customs.find(function(x){ return x.id === view.customId; });
+  if (c){
+    if (rec.remaining > 0){ c.status = "pending"; delete c.masteredAt; }
+    else { c.status = "done"; c.masteredAt = Date.now(); }
+  }
+  save();
+  return rec;
+}
+function recordStudyAnswer(view, pos, pass, opts){
+  return studyKind === "custom" ? recordCustomAnswer(view, pos, pass, opts)
+                                : recordAnswer(view, pos, pass, opts);
 }
 
 /* ---------------- 发音 / 语音识别 ---------------- */
@@ -2741,10 +2818,11 @@ var VOICE_HINT = "这个浏览器用不了语音识别，已切到自评；想�
 
 /* ---------------- 界面 ---------------- */
 var view = "home";
+var studyKind = "daily";   /* daily=每日任务 / custom=我不会的词专练 */
 var searchState = { q:"", results:[], expanded:null, note:"" };
 var overviewState = { q:"", filter:"all", page:0 };
 function navHtml(){
-  var items = [["home","首页"],["search","搜词"],["overview","词库"],["customs","生词本"],["settings","设置"]];
+  var items = [["home","首页"],["search","搜词"],["overview","词库"],["customs","输入生词"],["settings","设置"]];
   return '<nav class="pnav">' + items.map(function(it){
     return '<button data-nav="' + it[0] + '" class="' + (view===it[0]?"on":"") + '">' + it[1] + '</button>';
   }).join("") + '</nav>';
@@ -2767,6 +2845,7 @@ function render(){
   else if (view === "customs") viewCustoms();
   else if (view === "settings") viewSettings();
   else if (view === "study") viewStudy();
+  else if (view === "customStudy") viewCustomStudy();
   else viewHome();
 }
 function viewHome(){
@@ -2780,19 +2859,32 @@ function viewHome(){
     '<header class="ptop"><div class="plogo">FastVocab</div><div class="pmuted">个人版</div></header>' +
     '<section class="hero phero"><div class="kicker">' + esc(book.name) + ' · ' + esc(stage.label) + '</div>' +
     '<h1>' + esc(todayNote) + '</h1><p class="lede">' + esc(prog) +
-    (pending ? ' · 生词本待背 ' + pending + ' 个' : '') + '</p>' +
+    (pending ? ' · 我不会的词待背 ' + pending + ' 个' : '') + '</p>' +
     '<div class="pstats"><span>已掌握 <b>' + c.mastered + '</b></span><span>待复习 <b>' + c.review +
     '</b></span><span>没背过 <b>' + c.fresh + '</b></span><span>共 <b>' + c.total + '</b></span></div>' +
     '<button class="btn" id="start">开始今天的词</button>' +
     '<button class="btn ghost" id="change-book">换词书 / 阶段</button></section>' +
+    '<div class="pcustom-entries" id="custom-entries">' +
+    '<button class="entry pentry-primary" data-go="customs" id="custom-input"><b>输入生词</b>' +
+    '<span>做题遇到的生词加进来</span></button>' +
+    '<button class="entry pentry-primary pentry-strong" id="custom-start"><b>我不会的词</b>' +
+    '<span>' + (pending ? '待背 ' + pending + ' 个 · 点一下直接背' : '还没有待背的词') + '</span></button></div>' +
+    '<div id="custom-empty-note"></div>' +
     '<div class="entries pentries">' +
     '<button class="entry" data-go="search"><b>搜词</b><span>查词义、词性、例句、搭配</span></button>' +
     '<button class="entry" data-go="overview"><b>单词总览</b><span>看本阶段全部单词和状态</span></button>' +
-    '<button class="entry" data-go="customs"><b>生词本</b><span>做题遇到的生词加进来背</span></button>' +
+    '<button class="entry" data-go="customs"><b>管理我不会的词</b><span>待背、已过关、编辑词义</span></button>' +
     '<button class="entry" data-go="settings"><b>设置</b><span>模式、倒计时、发音、锁定</span></button></div>' +
     '<p class="pmuted pfoot">进度只存在这台手机的浏览器里，换手机或清浏览器数据会丢。</p>'
   );
   document.getElementById("start").onclick = function(){ view = "study"; render(); };
+  document.getElementById("custom-start").onclick = function(){
+    if (startCustomStudy()) return;
+    var note = document.getElementById("custom-empty-note");
+    note.innerHTML = '<div class="pcustom-note">还没有待背的词，先输入生词吧。' +
+      '<button class="plink" id="custom-empty-go">去输入生词 ›</button></div>';
+    document.getElementById("custom-empty-go").onclick = function(){ view = "customs"; render(); };
+  };
   document.getElementById("change-book").onclick = function(){ view = "books"; render(); };
   app.querySelectorAll("[data-go]").forEach(function(b){ b.onclick = function(){ view = b.dataset.go; render(); }; });
 }
@@ -2841,7 +2933,7 @@ function entryDetailHtml(entry, opts){
   if (entry.col && entry.col.length) html += '<div class="detail"><h3>简单搭配</h3>' +
     entry.col.map(function(c){ return '<div class="coll"><b class="latin">' + esc(c[0]) +
       '</b><span>' + esc(c[1]) + '</span></div>'; }).join("") + '</div>';
-  if (opts.addCustom) html += '<button class="btn ghost" data-add-custom="' + esc(entry.key) + '">加入生词本</button>';
+  if (opts.addCustom) html += '<button class="btn ghost" data-add-custom="' + esc(entry.key) + '">加入我不会的词</button>';
   return html + '</div>';
 }
 function bindEntryButtons(root){
@@ -2852,19 +2944,115 @@ function bindEntryButtons(root){
     b.onclick = function(ev){
       ev.stopPropagation();
       var e = DICT[b.dataset.addCustom];
-      if (e) addCustom(e.word, e.zh, e.ipa);
-      b.textContent = "已加入生词本 ✓"; b.disabled = true;
+      if (e) addCustomFromEntry(e);
+      b.textContent = "已加入我不会的词 ✓"; b.disabled = true;
     };
   });
 }
-function addCustom(word, zh, ipa){
+/* ---------------- 我不会的词（自输入词专练） ---------------- */
+function pendingCustoms(){ return S.customs.filter(function(c){ return c.status === "pending"; }); }
+function doneCustoms(){ return S.customs.filter(function(c){ return c.status === "done"; }); }
+var _bookWords = null;
+function allBookWords(){
+  if (_bookWords) return _bookWords;
+  _bookWords = {};
+  if (META) META.books.forEach(function(b){
+    b.stages.forEach(function(st){ st.words.forEach(function(w){ _bookWords[w.toLowerCase()] = 1; }); });
+  });
+  return _bookWords;
+}
+/* 默认义项贴合当前阶段：词书里的词用词书清洗义项（entry.zh，如高考该考的义项）；
+   不在任何词书时 entry.zh 是全词典拼的长串，按 senses 顺序只取前 4 个常用义项，
+   不把专业义项一股脑塞进来。搜词页仍展示全词典义项，不受影响。 */
+function defaultZhForEntry(entry){
+  if (!entry) return "";
+  if (allBookWords()[entry.key]) return entry.zh || "";
+  if (entry.senses && entry.senses.length){
+    var left = 4, groups = [];
+    entry.senses.forEach(function(g){
+      if (left <= 0) return;
+      var items = (g[1] || []).slice(0, left);
+      if (!items.length) return;
+      left -= items.length;
+      groups.push((g[0] ? g[0] + " " : "") + items.join("，"));
+    });
+    if (groups.length) return groups.join("；");
+  }
+  return String(entry.zh || "").split(/[；;]/).slice(0, 4).join("；");
+}
+function addCustom(word, zh, ipa, opts){
+  opts = opts || {};
   var key = String(word).trim().toLowerCase();
   if (!key) return null;
   var exist = S.customs.find(function(c){ return c.word.toLowerCase() === key; });
-  if (exist){ exist.status = "pending"; if (zh) exist.zh = zh; save(); return exist; }
-  var c = { id:S.nextCustomId++, word:String(word).trim(), zh:zh||"", ipa:ipa||"", status:"pending", t:Date.now() };
+  if (exist){
+    exist.status = "pending"; delete exist.masteredAt;
+    /* 用户编辑过的词义不被搜词页再次加入覆盖；管理页手填则以手填为准 */
+    if (zh && (opts.forceZh || !exist.edited)) exist.zh = zh;
+    if (opts.edited) exist.edited = true;
+    if (ipa && !exist.ipa) exist.ipa = ipa;
+    save(); return exist;
+  }
+  var c = { id:S.nextCustomId++, word:String(word).trim(), zh:zh||"", ipa:ipa||"",
+            status:"pending", t:Date.now() };
+  if (opts.edited) c.edited = true;
   S.customs.push(c); save();
   return c;
+}
+function addCustomFromEntry(entry){
+  return addCustom(entry.word, defaultZhForEntry(entry), entry.ipa);
+}
+function deleteCustom(id){
+  S.customs = S.customs.filter(function(c){ return c.id !== id; });
+  if (S.customStudy) pruneQueueItems(S.customStudy, function(it){ return it.c === id; });
+  save();
+}
+function requeueCustom(id){
+  var c = S.customs.find(function(x){ return x.id === id; });
+  if (!c) return;
+  c.status = "pending"; delete c.masteredAt;
+  var q = S.customStudy;
+  if (q && q.pos < q.items.length &&
+      !q.items.slice(q.pos).some(function(it){ return it.c === id; })){
+    q.seq = (q.seq || 0) + 1;
+    q.items.push({ c:id, k:c.word.toLowerCase(), u:"c" + id + "#" + q.seq, rep:0 });
+    q.baseTotal = (q.baseTotal || 0) + 1;
+  }
+  save();
+}
+/* 专练队列持久化在 S.customStudy，刷新可继续；新加入的待背词追加到队尾，
+   上一轮背完后再开始则开新一轮。顺序按加入顺序。 */
+function ensureCustomStudy(){
+  var q = S.customStudy;
+  if (!q || !Array.isArray(q.items)){
+    q = S.customStudy = { pos:0, items:[], everWrong:{}, repeatTarget:{}, rareLeft:{},
+                          baseTotal:0, seq:0, startedAt:Date.now() };
+  }
+  if (!q.everWrong) q.everWrong = {};
+  if (!q.repeatTarget) q.repeatTarget = {};
+  if (!q.rareLeft) q.rareLeft = {};
+  var ids = {};
+  S.customs.forEach(function(c){ ids[c.id] = 1; });
+  pruneQueueItems(q, function(it){ return !ids[it.c]; });
+  if (q.pos >= q.items.length && pendingCustoms().length){
+    q.pos = 0; q.items = []; q.everWrong = {}; q.repeatTarget = {}; q.rareLeft = {};
+    q.baseTotal = 0; q.startedAt = Date.now();
+  }
+  pendingCustoms().forEach(function(c){
+    var queued = q.items.slice(q.pos).some(function(it){ return it.c === c.id; });
+    if (queued) return;
+    q.seq = (q.seq || 0) + 1;
+    q.items.push({ c:c.id, k:c.word.toLowerCase(), u:"c" + c.id + "#" + q.seq, rep:0 });
+    q.baseTotal = (q.baseTotal || 0) + 1;
+  });
+  save();
+  return q;
+}
+function startCustomStudy(){
+  if (!pendingCustoms().length) return false;
+  ensureCustomStudy();
+  view = "customStudy"; render();
+  return true;
 }
 
 /* ---------------- 搜词 ---------------- */
@@ -3004,23 +3192,62 @@ function paintOverview(){
   });
 }
 
-/* ---------------- 生词本 ---------------- */
+/* ---------------- 我不会的词：管理页（输入/编辑/待背/已过关） ---------------- */
+var editingCustomId = null;
+function customCardHtml(c){
+  var editing = editingCustomId === c.id;
+  var html = '<section class="card pcard" data-custom-card="' + c.id + '">' +
+    '<div class="pword-row"><b class="latin">' + esc(c.word) + '</b>' +
+    (c.ipa ? '<span class="ipa">/' + esc(c.ipa) + '/</span>' : '') +
+    '<span class="badge">' + (c.status === "pending" ? "待背" : "已过关") + '</span>' +
+    (c.edited ? '<span class="badge rare">词义已编辑</span>' : '') + '</div>' +
+    '<div class="pzh">' + zhHtml(c.zh || "") + '</div>';
+  if (editing){
+    var segs = String(c.zh || "").split(/[；;]/).map(function(x){ return x.trim(); }).filter(Boolean);
+    if (!segs.length) segs = [""];
+    html += '<div class="psense-editor" data-editor="' + c.id + '">' +
+      '<p class="pmuted">逐条改义项，可以删掉不要的、加一条自己输入的；保存后背词判题以这里为准。</p>' +
+      segs.map(function(seg){
+        return '<div class="psense-row"><input class="psearch psense-input" value="' + esc(seg) +
+          '" placeholder="中文义项，如 n. 感激，感谢">' +
+          '<button class="plink danger" data-del-sense>删除</button></div>';
+      }).join("") +
+      '<div class="prow"><button class="plink" data-add-sense>＋ 加一条义项</button></div>' +
+      '<div class="pmuted" data-edit-note></div>' +
+      '<div class="prow2"><button class="btn" data-save-senses="' + c.id + '">保存词义</button>' +
+      '<button class="btn ghost" data-cancel-edit>取消</button></div></div>';
+  } else {
+    html += '<div class="prow"><button class="plink" data-edit="' + c.id + '">编辑词义</button>' +
+      (c.status === "done"
+        ? '<button class="plink" data-again="' + c.id + '">重新加入待背</button>' : '') +
+      '<button class="plink danger" data-del="' + c.id + '">删除</button></div>';
+  }
+  return html + '</section>';
+}
 function viewCustoms(){
-  var list = S.customs.slice().reverse();
+  var pending = pendingCustoms().slice().reverse();
+  var done = doneCustoms().slice().reverse();
   shell(
-    '<header class="ptop"><h2>生词本</h2><div class="pmuted">待背的会排进下一次背词</div></header>' +
-    '<section class="card pcard"><input id="cw" class="psearch" placeholder="英文生词" autocomplete="off" autocapitalize="off">' +
-    '<input id="czh" class="psearch" placeholder="文中意思（词典里有可不填，自动补）">' +
-    '<button class="btn" id="cadd">加入生词本</button><div id="cnote" class="pmuted"></div></section>' +
-    '<div id="clist">' + (list.length ? list.map(function(c){
-      return '<section class="card pcard"><div class="pword-row"><b class="latin">' + esc(c.word) + '</b>' +
-        (c.ipa ? '<span class="ipa">/' + esc(c.ipa) + '/</span>' : '') +
-        '<span class="badge">' + (c.status==="pending" ? "待背" : "背过了") + '</span></div>' +
-        '<div class="pzh">' + zhHtml(c.zh || "") + '</div>' +
-        '<div class="prow"><button class="plink" data-again="' + c.id + '">再背一次</button>' +
-        '<button class="plink danger" data-del="' + c.id + '">删除</button></div></section>';
-    }).join("") : '<p class="empty">还没有生词。做题遇到不认识的词，加进来。</p>') + '</div>'
+    '<header class="ptop"><h2>我不会的词</h2><div class="pmuted">待背 ' + pending.length +
+    ' · 已过关 ' + done.length + '</div></header>' +
+    '<section class="card pcard"><h3>输入生词</h3>' +
+    '<input id="cw" class="psearch" placeholder="英文单词" autocomplete="off" autocapitalize="off">' +
+    '<input id="czh" class="psearch" placeholder="中文意思（可不填，按当前阶段自动给常用义项）">' +
+    '<button class="btn" id="cadd">加入我不会的词</button><div id="cnote" class="pmuted"></div>' +
+    '<button class="btn ghost" id="custom-start-manage">开始背我不会的词' +
+    (pending.length ? '（待背 ' + pending.length + ' 个）' : '') + '</button></section>' +
+    '<h3 class="psection-title">待背</h3><div id="clist-pending">' +
+    (pending.length ? pending.map(customCardHtml).join("")
+      : '<p class="empty">还没有待背的词。在上面输入生词，或从搜词页点「加入我不会的词」。</p>') + '</div>' +
+    '<h3 class="psection-title">已过关</h3><div id="clist-done">' +
+    (done.length ? done.map(customCardHtml).join("")
+      : '<p class="empty">还没有已过关的词。背过的词会移到这里，可以重新加入待背。</p>') + '</div>'
   );
+  document.getElementById("custom-start-manage").onclick = function(){
+    if (startCustomStudy()) return;
+    document.getElementById("cnote").textContent = "还没有待背的词，先在上面输入生词吧";
+    document.getElementById("cw").focus();
+  };
   document.getElementById("cadd").onclick = function(){
     var w = document.getElementById("cw").value.trim();
     var zh = document.getElementById("czh").value.trim();
@@ -3028,22 +3255,67 @@ function viewCustoms(){
     if (!w){ note.textContent = "先填英文单词"; return; }
     loadLetter(letterOf(w)).then(function(){
       var e = DICT[w.toLowerCase()];
-      if (e && !zh) zh = e.zh;
-      if (!zh){ note.textContent = "词典里没查到这个词，把文中意思填上再加"; return; }
-      addCustom(w, zh, e ? e.ipa : "");
+      if (!zh && e) zh = defaultZhForEntry(e);
+      if (!zh){ note.textContent = "词典里没查到这个词，把中文意思填上再加"; return; }
+      addCustom(w, zh, e ? e.ipa : "", { forceZh:true, edited:!!document.getElementById("czh").value.trim() });
+      editingCustomId = null;
       render();
     });
   };
   app.querySelectorAll("[data-del]").forEach(function(b){
-    b.onclick = function(){
-      S.customs = S.customs.filter(function(c){ return c.id !== Number(b.dataset.del); });
-      save(); render();
-    };
+    b.onclick = function(){ deleteCustom(Number(b.dataset.del)); render(); };
   });
   app.querySelectorAll("[data-again]").forEach(function(b){
+    b.onclick = function(){ requeueCustom(Number(b.dataset.again)); render(); };
+  });
+  app.querySelectorAll("[data-edit]").forEach(function(b){
+    b.onclick = function(){ editingCustomId = Number(b.dataset.edit); render(); };
+  });
+  app.querySelectorAll("[data-cancel-edit]").forEach(function(b){
+    b.onclick = function(){ editingCustomId = null; render(); };
+  });
+  app.querySelectorAll("[data-del-sense]").forEach(function(b){
     b.onclick = function(){
-      var c = S.customs.find(function(x){ return x.id === Number(b.dataset.again); });
-      if (c){ c.status = "pending"; save(); render(); }
+      var row = b.closest(".psense-row");
+      if (row) row.remove();
+    };
+  });
+  app.querySelectorAll("[data-add-sense]").forEach(function(b){
+    b.onclick = function(){
+      var editor = b.closest("[data-editor]");
+      var row = document.createElement("div");
+      row.className = "psense-row";
+      row.innerHTML = '<input class="psearch psense-input" value="" placeholder="自己输入中文义项">' +
+        '<button class="plink danger" data-del-sense>删除</button>';
+      row.querySelector("[data-del-sense]").onclick = function(){ row.remove(); };
+      editor.insertBefore(row, b.closest(".prow"));
+      row.querySelector("input").focus();
+    };
+  });
+  app.querySelectorAll("[data-save-senses]").forEach(function(b){
+    b.onclick = function(){
+      var id = Number(b.dataset.saveSenses);
+      var editor = b.closest("[data-editor]");
+      var segs = [];
+      editor.querySelectorAll(".psense-input").forEach(function(inp){
+        var v = inp.value.trim();
+        if (v) segs.push(v);
+      });
+      if (!segs.length){
+        editor.querySelector("[data-edit-note]").textContent = "至少留一个义项，或者取消编辑";
+        return;
+      }
+      var c = S.customs.find(function(x){ return x.id === id; });
+      if (!c) return;
+      c.zh = segs.join("；");
+      c.edited = true; c.editedAt = Date.now();
+      /* 义项变了，旧的已会义项/改判记录对不上新释义，重置该词专练记录，
+         判题完全以编辑后的义项为准（词书背词的记录不受影响） */
+      if (S.senses) delete S.senses["c" + id];
+      if (S.learned) delete S.learned["c" + id];
+      save();
+      editingCustomId = null;
+      render();
     };
   });
 }
@@ -3068,7 +3340,7 @@ function viewSettings(){
     '</section>' +
     '<section class="card pcard"><h3>锁定</h3><p class="pmuted">这台设备已记住解锁。锁定后下次打开要重新输密码，进度不会丢。</p>' +
     '<button class="btn ghost" id="lock">锁定 / 忘记密码</button></section>' +
-    '<section class="card pcard"><h3>数据</h3><p class="pmuted">进度、生词本只存在这台手机浏览器。' +
+    '<section class="card pcard"><h3>数据</h3><p class="pmuted">进度、我不会的词只存在这台手机浏览器。' +
     (META.dictSource === "dictionary" ? "搜词为全词典数据。" : "搜词目前是六本词书词典，全词典数据接入后更新。") +
     '释义数据来自 ECDICT（MIT），例句来自 Tatoeba（CC-BY 2.0 FR）。</p>' +
     '<button class="btn ghost danger" id="reset">清空全部进度</button></section>'
@@ -3086,7 +3358,7 @@ function viewSettings(){
     idbClearKey().then(function(){ location.reload(); });
   };
   document.getElementById("reset").onclick = function(){
-    if (confirm("确定清空全部进度、生词本和设置？这个操作不能恢复。")){
+    if (confirm("确定清空全部进度、我不会的词和设置？这个操作不能恢复。")){
       localStorage.removeItem(LS_KEY); location.reload();
     }
   };
@@ -3094,41 +3366,49 @@ function viewSettings(){
 
 /* ---------------- 背词 ---------------- */
 var studyRevealed = false;
-function viewStudy(){
+function curQueue(){
+  return studyKind === "custom" ? S.customStudy : S.batches[selKey()];
+}
+function enterStudy(kind){
+  studyKind = kind;
   clearTimers(); stopVoice(); studyRevealed = false;
   if (S.mode === "voice" && !SR){ S.mode = "self"; save(); }
-  var batch = ensureBatch();
+  var batch = kind === "custom" ? ensureCustomStudy() : ensureBatch();
   if (!batch.items.length){ view = "home"; return render(); }
   if (batch.pos >= batch.items.length) return viewFinish();
-  var it = batch.items[batch.pos];
   var needWords = batch.items.slice(batch.pos, batch.pos+30).map(function(x){ return x.k; });
   app.innerHTML = '<div class="page pwrap"><p class="pmuted">加载单词…</p></div>';
   ensureEntries(needWords).then(function(){
-    if (view !== "study") return;
+    if (view !== (kind === "custom" ? "customStudy" : "study")) return;
     paintStudy();
   }).catch(function(err){
     app.innerHTML = '<div class="page pwrap"><p class="empty">加载失败：' + esc(err.message) + '</p></div>';
   });
 }
+function viewStudy(){ enterStudy("daily"); }
+function viewCustomStudy(){ enterStudy("custom"); }
 function paintStudy(){
-  var batch = S.batches[selKey()];
+  clearTimers(); stopVoice();
+  var batch = curQueue();
+  var isCustom = studyKind === "custom";
   if (batch.pos >= batch.items.length) return viewFinish();
   var pos = batch.pos;
   var item = itemView(batch.items[pos]);
   if (!item){ batch.pos++; save(); return paintStudy(); }
   var stage = curStage();
   var info = viewSenseInfo(item);
-  var rareActive = rareOn() && info.knownCount > 0 && info.targetCount > 0;
+  /* 专练认出 1 个意思就算过，不受全量阶段 needAll / 熟词僻义只考不会义项影响 */
+  var rareActive = !isCustom && rareOn() && info.knownCount > 0 && info.targetCount > 0;
   var rep = batch.items[pos].rep || 0;
   var repLeft = rep ? repeatState(batch, pos).remaining : 0;
   var badges = "";
-  if (batch.day === 7) badges += '<span class="badge">总复习</span>';
-  if (item.isCustom) badges += '<span class="badge custom">生词本</span>';
+  if (!isCustom && batch.day === 7) badges += '<span class="badge">总复习</span>';
+  if (isCustom) badges += '<span class="badge custom">我不会的词</span>';
   if (rep) badges += '<span class="badge review">答错过 · ' +
     (repLeft > 0 ? "这次之后还要再来 " + repLeft + " 次" : "补出现最后一次") + '</span>';
-  if (rareOn()) badges += '<span class="badge rare">熟词僻义' +
+  if (!isCustom && rareOn()) badges += '<span class="badge rare">熟词僻义' +
     (rareActive ? " · 只考不会的 " + info.targetCount + " 个意思" : "开着") + '</span>';
-  var ask = stage.needAll
+  var ask = (!isCustom && stage.needAll)
     ? (rareActive ? "把不会的意思说全" : "意思要说全")
     : "认出 1 个意思就算过";
   if (S.mode === "keyboard" && countdownOn()) ask += " · 开始输入才开始 5 秒倒计时";
@@ -3145,7 +3425,8 @@ function paintStudy(){
   app.innerHTML =
     '<div class="page pwrap"><div class="study">' +
     '<header class="ptop"><button class="plink" id="quit">‹ 退出</button>' +
-    '<div class="pmuted">已过关 ' + clearedCount(batch) + ' / ' + batchTotal(batch) + '</div>' +
+    '<div class="pmuted">' + (isCustom ? '我不会的词 · ' : '') +
+    '已过关 ' + clearedCount(batch) + ' / ' + batchTotal(batch) + '</div>' +
     '<button class="plink" id="prev"' + (pos===0?" disabled":"") + '>上一个</button></header>' +
     '<div class="pbar"><div style="width:' + Math.round(clearedCount(batch)/Math.max(1,batchTotal(batch))*100) + '%"></div></div>' +
     '<div class="mode-switch">' + [["self","自评"],["voice","语音"],["keyboard","打字"]].map(function(m){
@@ -3179,7 +3460,7 @@ function paintStudy(){
 function judgeAnswer(item, text){
   var r = answerWithSenses(item, text);
   var stage = curStage();
-  if (r.pass && stage.needAll){
+  if (studyKind !== "custom" && r.pass && stage.needAll){
     var target = r.rare ? r.rare.targetBefore : r.total;
     var matched = r.rare ? r.rare.matchedTarget : r.matched;
     if (matched < target){
@@ -3191,12 +3472,18 @@ function judgeAnswer(item, text){
 }
 function showResult(item, pos, answerText, r){
   studyRevealed = true;
-  var batch = S.batches[selKey()];
-  var rec = recordAnswer(item, pos, r.pass,
-    { rareLeft: rareOn() && r.rare ? r.rare.remainingTarget > 0 : (r.pass ? false : undefined) });
+  var batch = curQueue();
+  var isCustom = studyKind === "custom";
+  var rec = recordStudyAnswer(item, pos, r.pass,
+    { rareLeft: !isCustom && rareOn() && r.rare ? r.rare.remainingTarget > 0 : (r.pass ? false : undefined) });
   var info = viewSenseInfo(item);
   var note = "";
-  if (rec.remaining > 0)
+  if (isCustom){
+    if (rec.remaining > 0)
+      note = (!r.pass ? "记住它。这次错了，后面还要再出现 " + REPEAT_EXTRA + " 次。" : "答对了。") +
+        "还差 " + rec.remaining + " 次补满才算过关。";
+    else note = "过关了，这个词移到已过关。";
+  } else if (rec.remaining > 0)
     note = (!r.pass ? "记住它。这次错了，后面还要再出现 " + REPEAT_EXTRA + " 次。" : "答对了。") +
       "今天还差 " + rec.remaining + " 次补满才算过关。错过一次，第 7 天总复习也会再见它。";
   else if (rec.target) note = "补满了，今天过关。错过一次，第 7 天总复习还会再过一遍。";
@@ -3209,19 +3496,19 @@ function showResult(item, pos, answerText, r){
     '<div class="presult-title">' + (r.pass ? "✓ 答对了" : "✗ 还没记住") + '</div>' +
     (answerText ? '<p class="pmuted">你答：' + esc(answerText) + '</p>' : '') +
     (!r.pass && r.reason ? '<p class="pmuted">' + esc(r.reason) + '</p>' : '') +
-    '<div class="pzh">' + zhHtmlFor(item, info) + '</div>' +
-    (zhLabelFor(info) ? '<p class="pmuted">' + esc(zhLabelFor(info)) + '</p>' : '') +
+    '<div class="pzh">' + (isCustom ? zhHtml(item.zh) : zhHtmlFor(item, info)) + '</div>' +
+    (!isCustom && zhLabelFor(info) ? '<p class="pmuted">' + esc(zhLabelFor(info)) + '</p>' : '') +
     (item.entry ? detailOnlyHtml(item.entry) : '') +
     (note ? '<p class="pmuted">' + esc(note) + '</p>' : '') +
     (!r.pass ? '<button class="btn ghost" id="override">我其实答对了</button>' : '') +
-    '<button class="btn" id="next">' + (last ? "完成今天" : "下一个") + '</button></div>';
+    '<button class="btn" id="next">' + (last ? (isCustom ? "完成专练" : "完成今天") : "下一个") + '</button></div>';
   bindEntryButtons(box);
   var ov = document.getElementById("override");
   if (ov) ov.onclick = function(){
     learnAnswer(item, answerText);
     markJudgeOverride(item, answerText);
     var r2 = { pass:true, rare:r.rare };
-    var rec2 = recordAnswer(item, pos, true, { override:true, rareLeft:false });
+    var rec2 = recordStudyAnswer(item, pos, true, { override:true, rareLeft:false });
     ov.textContent = "已改判 ✓" + (rec2.remaining ? "，后面还要再来 " + rec2.remaining + " 次" : "");
     ov.disabled = true;
   };
@@ -3246,6 +3533,7 @@ function setupSelf(item, pos, info){
     if (revealed) return; revealed = true; studyRevealed = true;
     clearTimers();
     var area = document.getElementById("self-area");
+    if (!area) return;
     var btn = document.getElementById("reveal");
     if (btn) btn.remove();
     var parts = info.parts;
@@ -3257,9 +3545,9 @@ function setupSelf(item, pos, info){
         esc(p.text) + '</span></label>';
     }).join("");
     area.innerHTML =
-      '<div class="pzh">' + zhHtmlFor(item, info) + '</div>' +
-      (zhLabelFor(info) ? '<p class="pmuted">' + esc(zhLabelFor(info)) + '</p>' : '') +
-      '<p class="pmuted">勾上你会的意思（熟词僻义靠这个记）</p>' + checks +
+      '<div class="pzh">' + (studyKind === "custom" ? zhHtml(item.zh) : zhHtmlFor(item, info)) + '</div>' +
+      (studyKind !== "custom" && zhLabelFor(info) ? '<p class="pmuted">' + esc(zhLabelFor(info)) + '</p>' : '') +
+      '<p class="pmuted">勾上你会的意思' + (studyKind === "custom" ? '' : '（熟词僻义靠这个记）') + '</p>' + checks +
       (item.entry ? detailOnlyHtml(item.entry) : '') +
       '<div class="prow2"><button class="btn" id="know">认识</button>' +
       '<button class="btn ghost" id="dontknow">不认识</button></div>';
@@ -3271,11 +3559,11 @@ function setupSelf(item, pos, info){
       recordKnownSenses(item, checked, parts);
       var stage = curStage();
       var targetChecked = info.targetIdx.filter(function(i){ return checked.indexOf(i) >= 0; }).length;
-      var realPass = pass && (!stage.needAll || targetChecked >= info.targetCount);
+      var realPass = pass && (studyKind === "custom" || !stage.needAll || targetChecked >= info.targetCount);
       var post = viewSenseInfo(item);
-      recordAnswer(item, pos, realPass,
-        { rareLeft: rareOn() ? post.targetCount > 0 : (realPass ? false : undefined) });
-      var batch = S.batches[selKey()];
+      recordStudyAnswer(item, pos, realPass,
+        { rareLeft: studyKind !== "custom" && rareOn() ? post.targetCount > 0 : (realPass ? false : undefined) });
+      var batch = curQueue();
       batch.pos = pos + 1; save();
       if (batch.pos >= batch.items.length) viewFinish();
       else paintStudy();
@@ -3355,6 +3643,25 @@ function setupVoice(item, pos){
   btn.addEventListener("mouseup", end);
 }
 function viewFinish(){
+  if (studyKind === "custom"){
+    var q = S.customStudy;
+    var pending = pendingCustoms().length;
+    shell(
+      '<section class="hero phero"><h1>我不会的词背完了 🎉</h1>' +
+      '<p class="lede">本轮过关 ' + (q ? clearedCount(q) : 0) + ' / ' + (q ? batchTotal(q) : 0) +
+      '。已过关的词在管理页可以查看、重新加入待背。</p>' +
+      '<div class="pstats"><span>待背 <b>' + pending + '</b></span><span>已过关 <b>' +
+      doneCustoms().length + '</b></span></div>' +
+      (pending ? '<button class="btn" id="custom-again">继续背待背的词</button>' : '') +
+      '<button class="btn' + (pending ? ' ghost' : '') + '" id="home">回首页</button>' +
+      '<button class="btn ghost" id="custom-manage">管理我不会的词</button></section>'
+    );
+    document.getElementById("home").onclick = function(){ view = "home"; render(); };
+    document.getElementById("custom-manage").onclick = function(){ view = "customs"; render(); };
+    var again = document.getElementById("custom-again");
+    if (again) again.onclick = function(){ startCustomStudy(); };
+    return;
+  }
   var batch = S.batches[selKey()];
   var c = stageCounts(curStage());
   shell(
